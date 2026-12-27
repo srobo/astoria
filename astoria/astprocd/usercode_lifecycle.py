@@ -235,12 +235,32 @@ class UsercodeLifecycle:
         ) -> None:
             output = outputs[source]
 
-            data = await output.readline()
-            while data != b"":
-                data_str = data.decode("utf-8", errors="ignore")
-                time_passed = datetime.now(tz=UTC) - start_time
-                log(fh, f"[{time_passed}] {data_str}", log_line_idx, source)
-                data = await output.readline()
+            while True:
+                data = None
+                try:
+                    data = await output.readline()
+                    if not data:
+                        return
+                    data_str = data.decode("utf-8", errors="ignore")
+                    elapsed = datetime.now(tz=UTC) - start_time
+                    line = f"[{elapsed}] {data_str}"
+                except Exception as exc:  # noqa: BLE001
+                    LOGGER.exception("Failed to process usercode %s", source.value)
+                    # Do not rely on the timestamp code to report its own failure.
+                    log(
+                        fh,
+                        f"[Astoria] Error processing {source.value}: "
+                        f"{type(exc).__name__}: {exc}\n",
+                        log_line_idx,
+                    )
+                    # readline discards an over-limit line and raises ValueError.
+                    # A stored stream exception, however, will recur on every read.
+                    if data is None and (
+                        not isinstance(exc, ValueError) or output.exception() is not None
+                    ):
+                        return
+                else:
+                    log(fh, line, log_line_idx, source)
                 log_line_idx += 1
 
         with log_path.open("w") as fh:

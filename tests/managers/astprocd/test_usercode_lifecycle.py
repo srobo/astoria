@@ -2,8 +2,10 @@
 import asyncio
 import re
 from contextlib import AbstractContextManager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
+from unittest.mock import patch
 
 import pytest
 
@@ -11,7 +13,7 @@ from astoria.astprocd.usercode_lifecycle import UsercodeLifecycle
 from astoria.common.code_status import CodeStatus
 from astoria.common.config import AstoriaConfig
 from astoria.common.disks import DiskInfo, DiskType, DiskUUID
-from astoria.common.ipc import UsercodeLogBroadcastEvent
+from astoria.common.ipc import LogEventSource, UsercodeLogBroadcastEvent
 from astoria.common.metadata import Metadata
 from astoria.common.mqtt.broadcast_helper import BroadcastHelper, T
 
@@ -124,6 +126,68 @@ class StatusInformTestHelper:
             metadata=Metadata.init(config),
         )
         return ucl, sith
+
+
+@pytest.mark.asyncio
+async def test_logger_recovers_from_long_line(tmp_path: Path) -> None:
+    """An oversized line should not hide subsequent output from either stream."""
+    ucl, sith = StatusInformTestHelper.setup(tmp_path)
+    stdout = asyncio.StreamReader(limit=8)
+    stdout.feed_data(b"too long for the reader\nnext\n")
+    stdout.feed_eof()
+    stderr = asyncio.StreamReader()
+    stderr.feed_data(b"other stream\n")
+    stderr.feed_eof()
+
+    await ucl.logger({LogEventSource.STDOUT: stdout, LogEventSource.STDERR: stderr})
+
+    lines = (tmp_path / "log.txt").read_text().splitlines()
+    assert lines == sith.log_helper.get_lines()
+    messages = [_strip_timestamp(line) for line in lines]
+    assert any("stdout" in msg and "ValueError" in msg for msg in messages)
+    assert "next" in messages
+    assert "other stream" in messages
+    assert messages[-1] == "=== LOG FINISHED ==="
+
+
+@pytest.mark.asyncio
+async def test_logger_reports_timestamp_failure(tmp_path: Path) -> None:
+    """A failure adding a timestamp must not prevent reporting the error."""
+    ucl, _ = StatusInformTestHelper.setup(tmp_path)
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(b"first\nsecond\n")
+    stdout.feed_eof()
+    stderr = asyncio.StreamReader()
+    stderr.feed_eof()
+
+    now = datetime.now(tz=UTC)
+    with patch("astoria.astprocd.usercode_lifecycle.datetime") as clock:
+        clock.now.side_effect = [now, RuntimeError("clock unavailable"), now, now]
+        await ucl.logger({LogEventSource.STDOUT: stdout, LogEventSource.STDERR: stderr})
+
+    text = (tmp_path / "log.txt").read_text()
+    assert "RuntimeError: clock unavailable" in text
+    assert "second" in text
+    assert "=== LOG FINISHED ===" in text
+
+
+@pytest.mark.asyncio
+async def test_logger_reports_stream_failure(tmp_path: Path) -> None:
+    """Report a failed reader once and let the other reader finish."""
+    ucl, _ = StatusInformTestHelper.setup(tmp_path)
+    stdout = asyncio.StreamReader()
+    stdout.feed_data(b"still running\n")
+    stdout.feed_eof()
+    stderr = asyncio.StreamReader()
+    stderr.set_exception(OSError("broken pipe"))
+
+    await ucl.logger({LogEventSource.STDOUT: stdout, LogEventSource.STDERR: stderr})
+
+    text = (tmp_path / "log.txt").read_text()
+    assert "still running" in text
+    assert "stderr" in text
+    assert text.count("OSError: broken pipe") == 1
+    assert "=== LOG FINISHED ===" in text
 
 
 def test_usercode_lifecycle_init() -> None:
